@@ -247,6 +247,14 @@ function addSyntheticR4ProjectIfMissing(context: RepositoryContext): void {
   }
 }
 
+const unguardedRepositoryMethods = new Set<PropertyKey>([
+  'constructor',
+  'assertAvailable',
+  'assertNotClosed',
+  'guardRepositoryMethods',
+  Symbol.dispose,
+]);
+
 /**
  * The Repository class manages reading and writing to the FHIR repository.
  * It is a thin layer on top of the database.
@@ -256,6 +264,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   private readonly context: RepositoryContext;
   private readonly connection: RepositoryConnection;
   private readonly ownsConnection: boolean;
+  private transactionChildRepo?: this;
   private closed = false;
 
   /**
@@ -296,6 +305,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
     if (!this.context.author?.reference) {
       throw new Error('Invalid author reference');
     }
+    this.guardRepositoryMethods();
   }
 
   get mode(): RepositoryMode {
@@ -303,6 +313,8 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   set mode(mode: RepositoryMode) {
+    this.assertNotClosed();
+    this.assertAvailable();
     this.connection.mode = mode;
   }
 
@@ -312,6 +324,14 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    */
   clone(): Repository {
     return new Repository(this.context);
+  }
+
+  private createTransactionScopedRepo(): this {
+    const RepositoryConstructor = this.constructor as new (
+      context: RepositoryContext,
+      connection?: RepositoryConnection
+    ) => this;
+    return new RepositoryConstructor(this.context, this.connection);
   }
 
   get shardId(): string {
@@ -328,7 +348,6 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       skipBackgroundJobs: this.context.skipBackgroundJobs,
     };
     if (this.connection.hasConnection()) {
-      this.assertNotClosed();
       return createSystemRepository(this.shardId, this.connection, contextDefaults);
     }
     return createSystemRepository(this.shardId, undefined, contextDefaults);
@@ -738,7 +757,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       let result: WithId<T>;
       if (options?.ifMatch) {
         // Conditional update requires transaction
-        result = await this.withTransaction(() => this.updateResourceImpl(resource, false, options));
+        result = await this.withTransaction((_client, txRepo) => txRepo.updateResourceImpl(resource, false, options));
       } else {
         result = await this.updateResourceImpl(resource, false, options);
       }
@@ -1042,9 +1061,9 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
       throw new OperationOutcomeError(forbidden);
     }
 
-    await this.withTransaction(async (conn) => {
-      const resource = await this.readResourceImpl<T>(resourceType, id);
-      return this.reindexResources(conn, [resource]);
+    await this.withTransaction(async (conn, txRepo) => {
+      const resource = await txRepo.readResourceImpl<T>(resourceType, id);
+      return txRepo.reindexResources(conn, [resource]);
     });
   }
 
@@ -1274,7 +1293,7 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
 
     const projectId = this.isSuperAdmin() ? undefined : this.context.currentProject?.id;
     const deletedIds = await this.withTransaction<string[]>(
-      async (client) => {
+      async (client, txRepo) => {
         const deleteQuery = new DeleteQuery(resourceType).where('id', 'IN', ids).returning('id');
         if (projectId) {
           deleteQuery.where('projectId', '=', projectId);
@@ -1288,11 +1307,11 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
         for (let i = 0; i < deleteResult.length; i++) {
           const res = deleteResult[i];
           deletedIds[i] = res.id;
-          await this.deleteFromLookupTables(client, { resourceType, id: res.id } as WithId<Resource>);
+          await txRepo.deleteFromLookupTables(client, { resourceType, id: res.id } as WithId<Resource>);
         }
 
         await new DeleteQuery(resourceType + '_History').where('id', 'IN', deletedIds).execute(client);
-        await this.postCommit(() => this.deleteCacheEntries(resourceType, deletedIds));
+        await txRepo.postCommit(() => txRepo.deleteCacheEntries(resourceType, deletedIds));
         return deletedIds;
       },
       { serializable: true }
@@ -2094,37 +2113,38 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
    * @returns The database client.
    */
   getDatabaseClient(mode: DatabaseMode): Pool | PoolClient {
-    this.assertNotClosed();
     return this.connection.getDatabaseClient(mode);
   }
 
   async withTransaction<TResult>(
-    callback: (client: PoolClient) => Promise<TResult>,
+    callback: (client: PoolClient, repo: this) => Promise<TResult>,
     options?: { serializable?: boolean }
   ): Promise<TResult> {
-    this.assertNotClosed();
-    return this.connection.withTransaction(callback, options);
+    const transactionRepo = this.createTransactionScopedRepo();
+    this.transactionChildRepo = transactionRepo;
+    try {
+      return await this.connection.withTransaction((client) => callback(client, transactionRepo), options);
+    } finally {
+      this.transactionChildRepo = undefined;
+    }
   }
 
   async withStatementTimeout<TResult>(
     options: StatementTimeoutOptions,
     callback: (client: PoolClient) => Promise<TResult>
   ): Promise<TResult> {
-    this.assertNotClosed();
     if (!this.ownsConnection) {
       throw new Error('Cannot set statement timeout on a borrowed repository connection');
     }
     return this.connection.withStatementTimeout(options, callback);
   }
 
-  async preCommit(fn: () => Promise<void>): Promise<void> {
-    this.assertNotClosed();
-    return this.connection.preCommit(fn);
+  async preCommit(fn: (repo: this) => void | Promise<void>): Promise<void> {
+    return this.connection.preCommit(async () => fn(this));
   }
 
-  async postCommit(fn: () => Promise<void>): Promise<void> {
-    this.assertNotClosed();
-    return this.connection.postCommit(fn);
+  async postCommit(fn: (repo: this) => void | Promise<void>): Promise<void> {
+    return this.connection.postCommit(async () => fn(this));
   }
 
   /**
@@ -2206,7 +2226,6 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   }
 
   async ensureInTransaction<TResult>(callback: (client: PoolClient) => Promise<TResult>): Promise<TResult> {
-    this.assertNotClosed();
     return this.connection.ensureInTransaction(callback);
   }
 
@@ -2225,6 +2244,54 @@ export class Repository extends FhirRepository<PoolClient> implements Disposable
   private assertNotClosed(): void {
     if (this.closed) {
       throw new Error('Already closed');
+    }
+  }
+
+  private assertAvailable(): void {
+    if (this.transactionChildRepo) {
+      throw new Error(
+        'Repository is in an active withTransaction callback; use the transaction-scoped repository passed to withTransaction'
+      );
+    }
+  }
+
+  private guardRepositoryMethods(): void {
+    const seen = new Set<PropertyKey>();
+    let prototype = Object.getPrototypeOf(this);
+
+    while (prototype && prototype !== Object.prototype) {
+      for (const propertyKey of Reflect.ownKeys(prototype)) {
+        if (seen.has(propertyKey) || unguardedRepositoryMethods.has(propertyKey)) {
+          continue;
+        }
+        seen.add(propertyKey);
+
+        const descriptor = Object.getOwnPropertyDescriptor(prototype, propertyKey);
+        if (typeof descriptor?.value !== 'function') {
+          continue;
+        }
+
+        const original = descriptor.value as (...args: unknown[]) => unknown;
+        const isAsyncFunction = original.constructor.name === 'AsyncFunction';
+        Object.defineProperty(this, propertyKey, {
+          configurable: true,
+          value: function (this: Repository, ...args: unknown[]): unknown {
+            try {
+              this.assertNotClosed();
+              this.assertAvailable();
+            } catch (err) {
+              if (isAsyncFunction) {
+                return Promise.reject(err);
+              }
+              throw err;
+            }
+            return original.apply(this, args);
+          },
+          writable: true,
+        });
+      }
+
+      prototype = Object.getPrototypeOf(prototype);
     }
   }
 }
